@@ -51,7 +51,7 @@ class GameClubHandler(BaseHTTPRequestHandler):
             else:
                 self.send_json({"error": "Маршрут не найден"}, 404)
 
-        except (ValueError, TypeError) as error:
+        except ValueError as error:
             self.handle_error(error)
 
     def send_json(self, data, status=200):
@@ -103,6 +103,13 @@ class GameClubHandler(BaseHTTPRequestHandler):
             raise ValidationError(
                 "Отсутствуют обязательные поля: " + ", ".join(missing)
             )
+
+    def read_patch(self, fields):
+        data = self.read_json()
+        for field in fields:
+            if field in data and data[field] is None:
+                raise ValidationError(f"Поле {field} не может быть null")
+        return data
 
     def handle_error(self, error):
         if isinstance(error, NotFoundError):
@@ -156,7 +163,7 @@ class GameClubHandler(BaseHTTPRequestHandler):
             else:
                 self.send_json({"error": "Маршрут не найден"}, 404)
 
-        except (ValueError, TypeError, KeyError) as error:
+        except ValueError as error:
             self.handle_error(error)
 
     def do_PATCH(self):
@@ -165,7 +172,7 @@ class GameClubHandler(BaseHTTPRequestHandler):
         try:
             if path.startswith("/computers/"):
                 computer_id = int(path.split("/")[-1])
-                data = self.read_json()
+                data = self.read_patch(("name", "type"))
 
                 computer = service.update_computer(
                     computer_id,
@@ -177,7 +184,7 @@ class GameClubHandler(BaseHTTPRequestHandler):
 
             elif path.startswith("/bookings/"):
                 booking_id = int(path.split("/")[-1])
-                data = self.read_json()
+                data = self.read_patch(("customer_name", "hours"))
 
                 booking = service.update_booking(
                     booking_id,
@@ -190,7 +197,7 @@ class GameClubHandler(BaseHTTPRequestHandler):
             else:
                 self.send_json({"error": "Маршрут не найден"}, 404)
 
-        except (ValueError, TypeError, KeyError) as error:
+        except ValueError as error:
             self.handle_error(error)
 
     def do_DELETE(self):
@@ -212,10 +219,11 @@ class GameClubHandler(BaseHTTPRequestHandler):
             else:
                 self.send_json({"error": "Маршрут не найден"}, 404)
 
-        except (ValueError, TypeError) as error:
+        except ValueError as error:
             self.handle_error(error)
 
 
-server = HTTPServer(("localhost", 8000), GameClubHandler)
-print("Сервер запущен на http://localhost:8000")
-server.serve_forever()
+if __name__ == "__main__":
+    with HTTPServer(("localhost", 8000), GameClubHandler) as server:
+        print("Сервер запущен на http://localhost:8000")
+        server.serve_forever()
