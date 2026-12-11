@@ -1,12 +1,12 @@
+from django.db import transaction
 from django.urls import path
 
-from models import Booking, Computer
-from repository import InMemoryRepository
 from service import GameClubService
 
 from . import views
+from .storage import BookingRepository, ComputerRepository
 
-service = GameClubService(InMemoryRepository(Computer), InMemoryRepository(Booking))
+service = GameClubService(ComputerRepository(), BookingRepository(), transaction.atomic)
 api = views.GameClubViews(service)
 
 urlpatterns = [

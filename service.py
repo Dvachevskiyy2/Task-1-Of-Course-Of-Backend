@@ -1,8 +1,31 @@
+from contextlib import nullcontext
+from functools import wraps
+
 from models import COMPUTER_TYPES, ValidationError
 
 
 class NotFoundError(ValueError):
     pass
+
+
+def atomic_operation(operation):
+    @wraps(operation)
+    def run(self, *args, **kwargs):
+        with self._transaction():
+            return operation(self, *args, **kwargs)
+
+    return run
+
+
+def validate_name(name, field_name):
+    if not isinstance(name, str) or not name.strip():
+        raise ValidationError(f"{field_name} должно быть непустой строкой")
+    try:
+        name.encode("utf-8")
+    except UnicodeEncodeError as error:
+        raise ValidationError(f"{field_name} содержит недопустимые символы") from error
+    if "\x00" in name:
+        raise ValidationError(f"{field_name} содержит недопустимые символы")
 
 
 def validate_hours(hours, computer):
@@ -13,15 +36,17 @@ def validate_hours(hours, computer):
 
 
 class GameClubService:
-    def __init__(self, computers, bookings):
+    def __init__(self, computers, bookings, transaction=nullcontext):
         self._computers = computers
         self._bookings = bookings
+        self._transaction = transaction
 
+    @atomic_operation
     def create_computer(self, name, computer_type):
-        if not isinstance(name, str) or not name.strip():
-            raise ValidationError("Имя компьютера должно быть непустой строкой")
+        validate_name(name, "Имя компьютера")
         return self._computers.create(name, computer_type)
 
+    @atomic_operation
     def create_booking(self, computer_id, customer_name, hours):
         if type(computer_id) is not int or computer_id <= 0:
             raise ValidationError("ID компьютера должен быть положительным целым числом")
@@ -30,14 +55,14 @@ class GameClubService:
         if computer.status != "Доступен":
             raise ValidationError("Компьютер уже занят")
 
-        if not isinstance(customer_name, str) or not customer_name.strip():
-            raise ValidationError("Имя пользователя должно быть непустой строкой")
+        validate_name(customer_name, "Имя пользователя")
 
         validate_hours(hours, computer)
 
         total_price = hours * computer.hourly_price
         booking = self._bookings.create(computer_id, customer_name, hours, total_price)
         computer.status = "Занят"
+        self._computers.save(computer)
         return booking
 
     def complete_booking(self, booking_id):
@@ -46,6 +71,7 @@ class GameClubService:
     def cancel_booking(self, booking_id):
         return self._finish_booking(booking_id, "Отменено")
 
+    @atomic_operation
     def _finish_booking(self, booking_id, status):
         booking = self.get_booking(booking_id)
         if booking.status != "Активно":
@@ -54,6 +80,8 @@ class GameClubService:
         computer = self.get_computer(booking.computer_id)
         booking.status = status
         computer.status = "Доступен"
+        self._bookings.save(booking)
+        self._computers.save(computer)
         return booking
 
     def get_computer(self, computer_id):
@@ -101,11 +129,12 @@ class GameClubService:
             result.append(booking)
         return result
 
+    @atomic_operation
     def update_computer(self, computer_id, name=None, computer_type=None):
         computer = self.get_computer(computer_id)
 
-        if name is not None and (not isinstance(name, str) or not name.strip()):
-            raise ValidationError("Имя компьютера должно быть непустой строкой")
+        if name is not None:
+            validate_name(name, "Имя компьютера")
 
         if computer_type is not None:
             if computer.status == "Занят":
@@ -115,18 +144,18 @@ class GameClubService:
         if name is not None:
             computer.name = name
 
+        self._computers.save(computer)
         return computer
 
+    @atomic_operation
     def update_booking(self, booking_id, customer_name=None, hours=None):
         booking = self.get_booking(booking_id)
 
         if booking.status != "Активно":
             raise ValidationError("Можно менять только активное бронирование")
 
-        if customer_name is not None and (
-            not isinstance(customer_name, str) or not customer_name.strip()
-        ):
-            raise ValidationError("Имя пользователя должно быть непустой строкой")
+        if customer_name is not None:
+            validate_name(customer_name, "Имя пользователя")
         if hours is not None:
             computer = self.get_computer(booking.computer_id)
             validate_hours(hours, computer)
@@ -135,17 +164,21 @@ class GameClubService:
         if customer_name is not None:
             booking.customer_name = customer_name
 
+        self._bookings.save(booking)
         return booking
 
+    @atomic_operation
     def delete_booking(self, booking_id):
         booking = self.get_booking(booking_id)
 
         if booking.status == "Активно":
             computer = self.get_computer(booking.computer_id)
             computer.status = "Доступен"
+            self._computers.save(computer)
 
         self._bookings.delete(booking_id)
 
+    @atomic_operation
     def delete_computer(self, computer_id):
         computer = self.get_computer(computer_id)
 

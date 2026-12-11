@@ -1,6 +1,7 @@
 from time import monotonic
 
 from django.conf import settings
+from django.core.management import call_command
 from django.core.management.commands.runserver import Command as RunServer
 from django.core.servers.basehttp import WSGIRequestHandler, WSGIServer
 
@@ -78,3 +79,7 @@ class TimeoutWSGIServer(WSGIServer):
 
 class Command(RunServer):
     server_cls = TimeoutWSGIServer
+
+    def inner_run(self, *args, **options):
+        call_command("migrate", interactive=False, verbosity=options["verbosity"])
+        return super().inner_run(*args, **options)

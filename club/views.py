@@ -1,9 +1,9 @@
 import json
 import re
 from functools import wraps
-from threading import Lock
 
 from django.conf import settings
+from django.db import IntegrityError
 from django.http import JsonResponse, UnreadablePostError
 
 from models import ValidationError
@@ -27,6 +27,8 @@ def endpoint(view):
             return JsonResponse({"error": str(error)}, status=404)
         except ValidationError as error:
             return JsonResponse({"error": str(error)}, status=400)
+        except IntegrityError:
+            return JsonResponse({"error": "Изменение нарушает целостность данных"}, status=409)
 
     return wrapped
 
@@ -114,14 +116,12 @@ def read_filters(request, allowed):
 class GameClubViews:
     def __init__(self, service):
         self.service = service
-        self.lock = Lock()
 
     def respond(self, operation, *args, status=200, message=None):
-        with self.lock:
-            data = operation(*args)
-            if message is not None:
-                data = {"message": message}
-            return JsonResponse(data, safe=False, status=status, json_dumps_params={"default": vars})
+        data = operation(*args)
+        if message is not None:
+            data = {"message": message}
+        return JsonResponse(data, safe=False, status=status, json_dumps_params={"default": vars})
 
     @endpoint
     def computers(self, request):

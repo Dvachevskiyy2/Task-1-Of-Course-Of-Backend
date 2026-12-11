@@ -1,12 +1,15 @@
 # Компьютерный клуб
 
-API на Django. Данные хранятся в памяти и сбрасываются при перезапуске.
+API на Django с PostgreSQL 18.
 
 Запуск:
 
 ```bash
+docker compose up -d --wait db
 uv run --locked python manage.py runserver
 ```
+
+Django применяет миграции при запуске. Для своей базы можно задать `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_DB`, `POSTGRES_USER` и `POSTGRES_PASSWORD`.
 
 Юнит-тесты:
 
@@ -14,4 +17,4 @@ uv run --locked python manage.py runserver
 uv run --locked python -m unittest -v
 ```
 
-Для проверки API запустите сервер и в отдельном терминале выполните `bash requests.sh`. Скрипт рассчитан на свежий запуск сервера.
+Для проверки API на пустой базе запустите в отдельном терминале `bash requests.sh`.

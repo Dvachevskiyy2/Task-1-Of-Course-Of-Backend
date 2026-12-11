@@ -16,5 +16,8 @@ class InMemoryRepository:
     def list(self):
         return list(self._items.values())
 
+    def save(self, item):
+        self._items[item.id] = item
+
     def delete(self, item_id):
         del self._items[item_id]

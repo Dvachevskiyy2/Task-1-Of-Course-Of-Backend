@@ -37,6 +37,18 @@ class GameClubServiceTests(unittest.TestCase):
             self.service.update_computer(computer.id, "Новое имя", "Другой")
         self.assertEqual((computer.name, computer.type), ("PC-1", "Стандарт"))
 
+    def test_database_incompatible_names_are_rejected(self):
+        computer = self.computer()
+        for name in ("Иван\x00", "\ud800"):
+            with self.subTest(name=name):
+                with self.assertRaises(ValidationError):
+                    self.service.create_booking(computer.id, name, 1)
+                with self.assertRaises(ValidationError):
+                    self.service.update_computer(computer.id, name=name)
+
+        self.assertEqual(self.service.get_computer(computer.id).name, "PC-1")
+        self.assertEqual(self.service.get_computer(computer.id).status, "Доступен")
+
     def test_limits_and_prices_at_boundaries(self):
         for computer_type, limit, price in (("Стандарт", 6, 100), ("Игровой", 12, 200)):
             with self.subTest(computer_type=computer_type):
