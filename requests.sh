@@ -26,6 +26,7 @@ check 201 POST /computers "${json[@]}" --data '{"name":"PC-1","type":"\u0421\u04
 check 201 POST /computers "${json[@]}" --data '{"name":"PC-2","type":"\u0418\u0433\u0440\u043e\u0432\u043e\u0439"}'
 check 200 GET /computers
 check 200 GET /computers/1
+check 405 PUT /computers/1
 check 200 GET '/computers?type=%D0%98%D0%B3%D1%80%D0%BE%D0%B2%D0%BE%D0%B9'
 check 200 GET '/computers?status=%D0%94%D0%BE%D1%81%D1%82%D1%83%D0%BF%D0%B5%D0%BD'
 check 200 PATCH /computers/1 "${json[@]}" --data '{"name":"PC-1-new"}'
@@ -79,4 +80,5 @@ check 200 DELETE /computers/1
 check 200 DELETE /computers/2
 check 200 GET /computers
 check 200 GET /bookings
+check 405 GET /bookings/1/complete
 check 404 GET /unknown

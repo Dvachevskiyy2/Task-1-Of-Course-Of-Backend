@@ -4,6 +4,10 @@ COMPUTER_TYPES = {
 }
 
 
+class ValidationError(ValueError):
+    pass
+
+
 class Computer:
     def __init__(self, computer_id, name, computer_type):
         self.id = computer_id
@@ -13,7 +17,7 @@ class Computer:
 
     def set_type(self, computer_type):
         if not isinstance(computer_type, str) or computer_type not in COMPUTER_TYPES:
-            raise ValueError("Неизвестный тип компьютера")
+            raise ValidationError("Неизвестный тип компьютера")
 
         rules = COMPUTER_TYPES[computer_type]
         self.type = computer_type
