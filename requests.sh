@@ -1,164 +1,82 @@
 #!/usr/bin/env bash
+set -euo pipefail
 
-BASE_URL="http://localhost:8000"
+BASE_URL=${BASE_URL:-http://localhost:8000}
 
-TYPE_GAMING="%D0%98%D0%B3%D1%80%D0%BE%D0%B2%D0%BE%D0%B9"
-STATUS_AVAILABLE="%D0%94%D0%BE%D1%81%D1%82%D1%83%D0%BF%D0%B5%D0%BD"
-STATUS_ACTIVE="%D0%90%D0%BA%D1%82%D0%B8%D0%B2%D0%BD%D0%BE"
+# После каждого запроса проверяем HTTP-код и показываем ответ.
+check() {
+  local expected=$1 method=$2 path=$3 output status
+  shift 3
 
-echo
-echo "========== 1. СОЗДАНИЕ КОМПЬЮТЕРОВ =========="
+  output=$(curl --silent --show-error --max-time 5 --request "$method" \
+    --write-out $'\n%{http_code}' "$@" "$BASE_URL$path")
+  status=${output##*$'\n'}
+  if [[ "$status" != "$expected" ]]; then
+    printf '%s %s: ожидался %s, получен %s\n%s\n' "$method" "$path" "$expected" "$status" "$output" >&2
+    exit 1
+  fi
+  printf '%s %s -> %s\n%s\n\n' "$method" "$path" "$status" "${output%$'\n'*}"
+}
 
-curl -sS -i -X POST "$BASE_URL/computers" \
-  -H "Content-Type: application/json" \
-  --data-binary '{"name":"PC-1","type":"\u0418\u0433\u0440\u043e\u0432\u043e\u0439"}'
-echo
+# Экранируем кириллицу в JSON и URL для совместимости с Git Bash на Windows.
+json=(-H 'Content-Type: application/json')
 
-curl -sS -i -X POST "$BASE_URL/computers" \
-  -H "Content-Type: application/json" \
-  --data-binary '{"name":"PC-2","type":"\u0421\u0442\u0430\u043d\u0434\u0430\u0440\u0442"}'
-echo
+# Компьютеры: создание, чтение, фильтры, изменение и ошибки.
+check 201 POST /computers "${json[@]}" --data '{"name":"PC-1","type":"\u0421\u0442\u0430\u043d\u0434\u0430\u0440\u0442"}'
+check 201 POST /computers "${json[@]}" --data '{"name":"PC-2","type":"\u0418\u0433\u0440\u043e\u0432\u043e\u0439"}'
+check 200 GET /computers
+check 200 GET /computers/1
+check 200 GET '/computers?type=%D0%98%D0%B3%D1%80%D0%BE%D0%B2%D0%BE%D0%B9'
+check 200 GET '/computers?status=%D0%94%D0%BE%D1%81%D1%82%D1%83%D0%BF%D0%B5%D0%BD'
+check 200 PATCH /computers/1 "${json[@]}" --data '{"name":"PC-1-new"}'
+check 404 GET /computers/999
+check 404 PATCH /computers/999 "${json[@]}" --data '{"name":"PC-3"}'
+check 404 DELETE /computers/999
+check 400 POST /computers "${json[@]}" --data '{"name":"PC-3","type":"\u041d\u0435\u0438\u0437\u0432\u0435\u0441\u0442\u043d\u044b\u0439"}'
+check 400 POST /computers "${json[@]}" --data '{"name":null,"type":"\u0418\u0433\u0440\u043e\u0432\u043e\u0439"}'
+check 400 POST /computers "${json[@]}" --data '{"name":"PC-3"}'
+check 400 POST /computers "${json[@]}" --data '{"name":'
+check 400 POST /computers "${json[@]}" --data '[]'
+check 411 POST /computers
+check 413 POST /computers -H 'Content-Length: 65537'
+check 400 PATCH /computers/1 "${json[@]}" --data '{"status":"\u0417\u0430\u043d\u044f\u0442"}'
+check 400 GET '/computers?status=unknown'
 
-curl -sS -i -X POST "$BASE_URL/computers" \
-  -H "Content-Type: application/json" \
-  --data-binary '{"name":"PC-3","type":"\u0418\u0433\u0440\u043e\u0432\u043e\u0439"}'
-echo
+# Бронирования: два разных лимита, чтение, фильтры и изменение.
+check 400 POST /bookings "${json[@]}" --data '{"computer_id":1,"customer_name":"Ivan","hours":7}'
+check 201 POST /bookings "${json[@]}" --data '{"computer_id":1,"customer_name":"Ivan","hours":3}'
+check 201 POST /bookings "${json[@]}" --data '{"computer_id":2,"customer_name":"Petr","hours":7}'
+check 200 GET /bookings
+check 200 GET /bookings/1
+check 200 GET '/bookings?status=%D0%90%D0%BA%D1%82%D0%B8%D0%B2%D0%BD%D0%BE'
+check 200 GET '/bookings?computer_id=1'
+check 200 PATCH /bookings/1 "${json[@]}" --data '{"customer_name":"Ivan Petrov","hours":5}'
+check 400 PATCH /bookings/1 "${json[@]}" --data '{"customer_name":"Other","hours":7}'
+check 400 POST /bookings "${json[@]}" --data '{"computer_id":1,"customer_name":"Other","hours":1}'
+check 400 PATCH /computers/1 "${json[@]}" --data '{"type":"\u0418\u0433\u0440\u043e\u0432\u043e\u0439"}'
+check 400 DELETE /computers/1
+check 400 GET '/bookings?computer_id=abc'
+check 404 GET /bookings/999
+check 404 PATCH /bookings/999 "${json[@]}" --data '{"hours":2}'
+check 404 DELETE /bookings/999
+check 404 POST /bookings "${json[@]}" --data '{"computer_id":999,"customer_name":"Other","hours":1}'
+check 404 POST /bookings/999/complete
+check 404 POST /bookings/999/cancel
 
-echo
-echo "========== 2. ПОЛУЧЕНИЕ И ФИЛЬТРАЦИЯ КОМПЬЮТЕРОВ =========="
-
-curl -sS -i "$BASE_URL/computers"
-echo
-
-curl -sS -i "$BASE_URL/computers/1"
-echo
-
-curl -sS -i "$BASE_URL/computers?type=$TYPE_GAMING"
-echo
-
-curl -sS -i "$BASE_URL/computers?status=$STATUS_AVAILABLE"
-echo
-
-curl -sS -i "$BASE_URL/computers/999"
-echo
-
-echo
-echo "========== 3. СОЗДАНИЕ БРОНИРОВАНИЙ =========="
-
-curl -sS -i -X POST "$BASE_URL/bookings" \
-  -H "Content-Type: application/json" \
-  --data-binary '{"computer_id":1,"customer_name":"\u0418\u0432\u0430\u043d","hours":3}'
-echo
-
-curl -sS -i -X POST "$BASE_URL/bookings" \
-  -H "Content-Type: application/json" \
-  --data-binary '{"computer_id":3,"customer_name":"\u041f\u0451\u0442\u0440","hours":2}'
-echo
-
-echo
-echo "========== 4. ПОЛУЧЕНИЕ И ФИЛЬТРАЦИЯ БРОНИРОВАНИЙ =========="
-
-curl -sS -i "$BASE_URL/bookings"
-echo
-
-curl -sS -i "$BASE_URL/bookings/1"
-echo
-
-curl -sS -i "$BASE_URL/bookings?status=$STATUS_ACTIVE"
-echo
-
-curl -sS -i "$BASE_URL/bookings?computer_id=1"
-echo
-
-curl -sS -i "$BASE_URL/bookings/999"
-echo
-
-echo
-echo "========== 5. ПРОВЕРКА ОШИБОК =========="
-
-curl -sS -i -X POST "$BASE_URL/bookings" \
-  -H "Content-Type: application/json" \
-  --data-binary '{"computer_id":1,"customer_name":"\u0414\u0440\u0443\u0433\u043e\u0439","hours":1}'
-echo
-
-curl -sS -i -X POST "$BASE_URL/computers" \
-  -H "Content-Type: application/json" \
-  --data-binary '{"name":"PC-BAD","type":"\u041d\u0435\u0438\u0437\u0432\u0435\u0441\u0442\u043d\u044b\u0439"}'
-echo
-
-curl -sS -i -X POST "$BASE_URL/bookings" \
-  -H "Content-Type: application/json" \
-  --data-binary '{"computer_id":2,"customer_name":"Test","hours":0}'
-echo
-
-echo
-echo "========== 6. ИЗМЕНЕНИЕ ДАННЫХ =========="
-
-curl -sS -i -X PATCH "$BASE_URL/computers/2" \
-  -H "Content-Type: application/json" \
-  --data-binary '{"name":"PC-2-UPDATED","type":"\u0421\u0442\u0430\u043d\u0434\u0430\u0440\u0442"}'
-echo
-
-curl -sS -i -X PATCH "$BASE_URL/bookings/1" \
-  -H "Content-Type: application/json" \
-  --data-binary '{"customer_name":"\u0418\u0432\u0430\u043d \u041f\u0435\u0442\u0440\u043e\u0432","hours":5}'
-echo
-
-curl -sS -i "$BASE_URL/computers/2"
-echo
-
-curl -sS -i "$BASE_URL/bookings/1"
-echo
-
-echo
-echo "========== 7. ЗАВЕРШЕНИЕ И ОТМЕНА =========="
-
-curl -sS -i -X POST "$BASE_URL/bookings/1/complete"
-echo
-
-curl -sS -i -X PATCH "$BASE_URL/bookings/1" \
-  -H "Content-Type: application/json" \
-  --data-binary '{"customer_name":"Test","hours":1}'
-echo
-
-curl -sS -i -X POST "$BASE_URL/bookings/2/cancel"
-echo
-
-curl -sS -i "$BASE_URL/computers"
-echo
-
-echo
-echo "========== 8. УДАЛЕНИЕ БРОНИРОВАНИЙ =========="
-
-curl -sS -i -X DELETE "$BASE_URL/bookings/1"
-echo
-
-curl -sS -i -X DELETE "$BASE_URL/bookings/2"
-echo
-
-curl -sS -i "$BASE_URL/bookings"
-echo
-
-echo
-echo "========== 9. УДАЛЕНИЕ КОМПЬЮТЕРОВ =========="
-
-curl -sS -i -X DELETE "$BASE_URL/computers/1"
-echo
-
-curl -sS -i -X DELETE "$BASE_URL/computers/2"
-echo
-
-curl -sS -i -X DELETE "$BASE_URL/computers/3"
-echo
-
-curl -sS -i "$BASE_URL/computers"
-echo
-
-echo
-echo "========== 10. НЕСУЩЕСТВУЮЩИЙ МАРШРУТ =========="
-
-curl -sS -i "$BASE_URL/unknown"
-echo
-
-echo
-echo "========== ТЕСТИРОВАНИЕ ЗАВЕРШЕНО =========="
+# Завершение, отмена, повторное бронирование и удаление.
+check 200 POST /bookings/1/complete
+check 400 POST /bookings/1/complete
+check 400 PATCH /bookings/1 "${json[@]}" --data '{"hours":1}'
+check 400 DELETE /computers/1
+check 200 POST /bookings/2/cancel
+check 400 POST /bookings/2/cancel
+check 201 POST /bookings "${json[@]}" --data '{"computer_id":2,"customer_name":"Other","hours":1}'
+check 200 DELETE /bookings/3
+check 200 DELETE /bookings/1
+check 200 DELETE /bookings/2
+check 200 PATCH /computers/1 "${json[@]}" --data '{"type":"\u0418\u0433\u0440\u043e\u0432\u043e\u0439"}'
+check 200 DELETE /computers/1
+check 200 DELETE /computers/2
+check 200 GET /computers
+check 200 GET /bookings
+check 404 GET /unknown

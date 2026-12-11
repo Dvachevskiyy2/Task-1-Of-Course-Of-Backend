@@ -9,6 +9,13 @@ class ValidationError(ValueError):
     pass
 
 
+def validate_hours(hours, computer):
+    if type(hours) is not int or hours <= 0:
+        raise ValidationError("Количество часов должно быть положительным целым числом")
+    if hours > computer.max_hours:
+        raise ValidationError(f"Для типа «{computer.type}» максимум {computer.max_hours} ч.")
+
+
 class GameClubService:
     def __init__(self):
         self.computers = {} # Словарь компьютеров
@@ -19,9 +26,6 @@ class GameClubService:
     def create_computer(self, name, computer_type):
         if not isinstance(name, str) or not name.strip():
             raise ValidationError("Имя компьютера должно быть непустой строкой")
-        if not isinstance(computer_type, str) or computer_type not in COMPUTER_TYPES:
-            raise ValidationError("Неизвестный тип компьютера")
-
         computer = Computer(self.next_computer_id, name, computer_type)
         self.computers[computer.id] = computer
         self.next_computer_id += 1
@@ -38,8 +42,7 @@ class GameClubService:
         if not isinstance(customer_name, str) or not customer_name.strip():
             raise ValidationError("Имя пользователя должно быть непустой строкой")
 
-        if type(hours) is not int or hours <= 0:
-            raise ValidationError("Неверно введено кол-во часов")
+        validate_hours(hours, computer)
 
         total_price = hours * computer.hourly_price
         booking = Booking(self.next_booking_id, computer_id, customer_name, hours, total_price)
@@ -87,6 +90,11 @@ class GameClubService:
         return list(self.computers.values())
 
     def filter_computers(self, computer_type=None, status=None):
+        if computer_type is not None and computer_type not in COMPUTER_TYPES:
+            raise ValidationError("Неизвестный тип компьютера")
+        if status is not None and status not in ("Доступен", "Занят"):
+            raise ValidationError("Неизвестный статус компьютера")
+
         result = []
 
         for computer in self.computers.values():
@@ -107,6 +115,9 @@ class GameClubService:
         return list(self.bookings.values())
 
     def filter_bookings(self, status=None, computer_id=None):
+        if status is not None and status not in ("Активно", "Завершено", "Отменено"):
+            raise ValidationError("Неизвестный статус бронирования")
+
         result = []
         for booking in self.bookings.values():
             if status is not None and booking.status != status:
@@ -129,14 +140,10 @@ class GameClubService:
         if computer_type is not None:
             if computer.status == "Занят":
                 raise ValidationError("Нельзя менять тип занятого компьютера")
-            if not isinstance(computer_type, str) or computer_type not in COMPUTER_TYPES:
-                raise ValidationError("Неизвестный тип компьютера")
+            computer.set_type(computer_type)
 
         if name is not None:
             computer.name = name
-        if computer_type is not None:
-            computer.type = computer_type
-            computer.hourly_price = COMPUTER_TYPES[computer_type]
 
         return computer
 
@@ -153,15 +160,13 @@ class GameClubService:
             not isinstance(customer_name, str) or not customer_name.strip()
         ):
             raise ValidationError("Имя пользователя должно быть непустой строкой")
-        if hours is not None and (type(hours) is not int or hours <= 0):
-            raise ValidationError("Неверно введено кол-во часов")
-
-        if customer_name is not None:
-            booking.customer_name = customer_name
         if hours is not None:
             computer = self.computers[booking.computer_id]
+            validate_hours(hours, computer)
             booking.hours = hours
             booking.total_price = hours * computer.hourly_price
+        if customer_name is not None:
+            booking.customer_name = customer_name
 
         return booking
 

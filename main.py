@@ -1,229 +1,189 @@
-from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
-from urllib.parse import urlparse, parse_qs
+import re
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Lock
+from time import monotonic
+from urllib.parse import parse_qs
 
-from service import GameClubService, NotFoundError, ValidationError
+from service import GameClubService, NotFoundError
+
+MAX_BODY_SIZE = 64 * 1024
+REQUEST_TIMEOUT = 3
+ROUTE = re.compile(r"/(computers|bookings)(?:/([^/]+)(?:/(complete|cancel))?)?")
 
 service = GameClubService()
+service_lock = Lock()
+
+
+class RequestError(ValueError):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+
+
+def reject_json_constant(value):
+    raise ValueError(f"Недопустимое значение JSON: {value}")
+
+
+def encode_json(data):
+    return json.dumps(data, ensure_ascii=False, default=vars).encode("utf-8", "backslashreplace")
 
 
 class GameClubHandler(BaseHTTPRequestHandler):
+    timeout = REQUEST_TIMEOUT
 
-    def do_GET(self):
-        parsed_url = urlparse(self.path)
-        path = parsed_url.path
-        params = parse_qs(parsed_url.query)
-
+    def send_body(self, body, status):
         try:
-            if path == "/computers":
-                computer_type = params.get("type", [None])[0]
-                status = params.get("status", [None])[0]
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except (ConnectionError, TimeoutError):
+            return
 
-                computers = service.filter_computers(
-                    computer_type,
-                    status
-                )
-                self.send_json(computers)
-
-            elif path.startswith("/computers/"):
-                computer_id = int(path.split("/")[-1])
-                computer = service.get_computer(computer_id)
-                self.send_json(computer)
-
-            elif path == "/bookings":
-                status = params.get("status", [None])[0]
-                computer_id = params.get("computer_id", [None])[0]
-
-                if computer_id is not None:
-                    computer_id = int(computer_id)
-
-                bookings = service.filter_bookings(
-                    status,
-                    computer_id
-                )
-                self.send_json(bookings)
-
-            elif path.startswith("/bookings/"):
-                booking_id = int(path.split("/")[-1])
-                booking = service.get_booking(booking_id)
-                self.send_json(booking)
-
-            else:
-                self.send_json({"error": "Маршрут не найден"}, 404)
-
-        except ValueError as error:
-            self.handle_error(error)
-
-    def send_json(self, data, status=200):
-        self.send_response(status)
-        self.send_header("Content-type", "application/json; charset=utf-8")
-        self.end_headers()
-
-        if isinstance(data, list):
-            result = []
-
-            for item in data:
-                result.append(item.__dict__)
-
-            data = result
-
-        elif not isinstance(data, dict):
-            data = data.__dict__
-
-        response = json.dumps(data, ensure_ascii=False)
-        self.wfile.write(response.encode("utf-8"))
+    def send_result(self, operation, *args, status=200, message=None):
+        with service_lock:
+            result = operation(*args)
+            body = encode_json({"message": message} if message else result)
+        self.send_body(body, status)
 
     def read_json(self):
-        content_length = self.headers.get("Content-Length")
+        lengths = self.headers.get_all("Content-Length", [])
+        if self.headers.get("Transfer-Encoding") is not None:
+            raise RequestError(400, "Transfer-Encoding не поддерживается")
+        if not lengths:
+            raise RequestError(411, "Требуется Content-Length")
+        if len(lengths) != 1 or not re.fullmatch(r"[0-9]+", lengths[0]):
+            raise RequestError(400, "Некорректный Content-Length")
 
-        if content_length is None:
-            raise ValidationError("Тело запроса отсутствует")
+        size = lengths[0].lstrip("0") or "0"
+        if len(size) > len(str(MAX_BODY_SIZE)) or int(size) > MAX_BODY_SIZE:
+            raise RequestError(413, "Тело запроса слишком большое")
+
+        body = bytearray()
+        length = int(size)
+        deadline = monotonic() + self.timeout
+        try:
+            while len(body) < length:
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise TimeoutError
+                self.connection.settimeout(remaining)
+                chunk = self.rfile.read1(length - len(body))
+                if not chunk:
+                    raise RequestError(400, "Тело запроса получено не полностью")
+                body.extend(chunk)
+        except TimeoutError:
+            raise RequestError(408, "Не удалось вовремя получить тело запроса")
+        finally:
+            self.connection.settimeout(self.timeout)
 
         try:
-            length = int(content_length)
-        except (TypeError, ValueError):
-            raise ValidationError("Некорректный Content-Length")
-
-        body = self.rfile.read(length)
-
-        try:
-            data = json.loads(body.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            raise ValidationError("Некорректный JSON")
-
+            data = json.loads(body.decode("utf-8"), parse_constant=reject_json_constant)
+        except (ValueError, RecursionError):
+            raise RequestError(400, "Некорректный JSON")
         if not isinstance(data, dict):
-            raise ValidationError("Тело запроса должно быть JSON-объектом")
-
+            raise RequestError(400, "Тело запроса должно быть JSON-объектом")
         return data
 
-    def require_fields(self, data, fields):
-        missing = [field for field in fields if field not in data]
-
-        if missing:
-            raise ValidationError(
-                "Отсутствуют обязательные поля: " + ", ".join(missing)
-            )
-
-    def read_patch(self, fields):
+    def read_fields(self, fields):
         data = self.read_json()
-        for field in fields:
-            if field in data and data[field] is None:
-                raise ValidationError(f"Поле {field} не может быть null")
+        unknown = data.keys() - fields
+        if unknown:
+            raise RequestError(400, "Неизвестные поля: " + ", ".join(sorted(unknown)))
+        if self.command == "POST":
+            missing = fields - data.keys()
+            if missing:
+                raise RequestError(400, "Отсутствуют поля: " + ", ".join(sorted(missing)))
+        elif not data:
+            raise RequestError(400, "Укажите хотя бы одно поле для изменения")
+        if any(value is None for value in data.values()):
+            raise RequestError(400, "Значения полей не могут быть null")
         return data
 
-    def handle_error(self, error):
-        if isinstance(error, NotFoundError):
-            status = 404
+    def read_filters(self, query, allowed):
+        params = parse_qs(query, keep_blank_values=True, max_num_fields=16)
+        if params.keys() - allowed or any(len(values) != 1 for values in params.values()):
+            raise RequestError(400, "Некорректные параметры фильтрации")
+        return {key: values[0] for key, values in params.items()}
+
+    def handle_api(self):
+        path, _, query = self.path.partition("?")
+        try:
+            match = ROUTE.fullmatch(path)
+            if match is None:
+                raise RequestError(404, "Маршрут не найден")
+            resource, raw_id, action = match.groups()
+            item_id = None if raw_id is None else int(raw_id)
+            if item_id is not None and item_id <= 0:
+                raise RequestError(400, "ID должен быть положительным целым числом")
+
+            if action is not None:
+                if resource != "bookings" or self.command != "POST":
+                    raise RequestError(404, "Маршрут не найден")
+                operation = service.complete_booking if action == "complete" else service.cancel_booking
+                self.send_result(operation, item_id)
+            elif resource == "computers":
+                self.handle_computers(item_id, query)
+            else:
+                self.handle_bookings(item_id, query)
+        except RequestError as error:
+            self.send_body(encode_json({"error": str(error)}), error.status)
+        except NotFoundError as error:
+            self.send_body(encode_json({"error": str(error)}), 404)
+        except ValueError as error:
+            self.send_body(encode_json({"error": str(error)}), 400)
+
+    def handle_computers(self, item_id, query):
+        if self.command == "GET":
+            if item_id is None:
+                params = self.read_filters(query, {"type", "status"})
+                self.send_result(service.filter_computers, params.get("type"), params.get("status"))
+            else:
+                self.send_result(service.get_computer, item_id)
+        elif self.command == "POST" and item_id is None:
+            data = self.read_fields({"name", "type"})
+            self.send_result(service.create_computer, data["name"], data["type"], status=201)
+        elif self.command == "PATCH" and item_id is not None:
+            data = self.read_fields({"name", "type"})
+            self.send_result(service.update_computer, item_id, data.get("name"), data.get("type"))
+        elif self.command == "DELETE" and item_id is not None:
+            self.send_result(service.delete_computer, item_id, message="Компьютер удален")
         else:
-            status = 400
+            raise RequestError(404, "Маршрут не найден")
 
-        self.send_json({"error": str(error)}, status)
-
-    def do_POST(self):
-        path = urlparse(self.path).path
-
-        try:
-            if path == "/computers":
-                data = self.read_json()
-                self.require_fields(data, ["name", "type"])
-
-                computer = service.create_computer(
-                    data["name"],
-                    data["type"]
-                )
-
-                self.send_json(computer, 201)
-
-            elif path == "/bookings":
-                data = self.read_json()
-                self.require_fields(data, ["computer_id", "customer_name", "hours"])
-
-                booking = service.create_booking(
-                    data["computer_id"],
-                    data["customer_name"],
-                    data["hours"]
-                )
-
-                self.send_json(booking, 201)
-
-            elif path.startswith("/bookings/") and path.endswith("/complete"):
-                booking_id = int(path.split("/")[-2])
-
-                booking = service.complete_booking(booking_id)
-
-                self.send_json(booking)
-
-            elif path.startswith("/bookings/") and path.endswith("/cancel"):
-                booking_id = int(path.split("/")[-2])
-
-                booking = service.cancel_booking(booking_id)
-
-                self.send_json(booking)
-
+    def handle_bookings(self, item_id, query):
+        if self.command == "GET":
+            if item_id is None:
+                params = self.read_filters(query, {"status", "computer_id"})
+                computer_id = int(params["computer_id"]) if "computer_id" in params else None
+                if computer_id is not None and computer_id <= 0:
+                    raise RequestError(400, "ID компьютера должен быть положительным целым числом")
+                self.send_result(service.filter_bookings, params.get("status"), computer_id)
             else:
-                self.send_json({"error": "Маршрут не найден"}, 404)
+                self.send_result(service.get_booking, item_id)
+        elif self.command == "POST" and item_id is None:
+            data = self.read_fields({"computer_id", "customer_name", "hours"})
+            self.send_result(
+                service.create_booking, data["computer_id"], data["customer_name"], data["hours"],
+                status=201,
+            )
+        elif self.command == "PATCH" and item_id is not None:
+            data = self.read_fields({"customer_name", "hours"})
+            self.send_result(service.update_booking, item_id, data.get("customer_name"), data.get("hours"))
+        elif self.command == "DELETE" and item_id is not None:
+            self.send_result(service.delete_booking, item_id, message="Бронирование удалено")
+        else:
+            raise RequestError(404, "Маршрут не найден")
 
-        except ValueError as error:
-            self.handle_error(error)
-
-    def do_PATCH(self):
-        path = urlparse(self.path).path
-
-        try:
-            if path.startswith("/computers/"):
-                computer_id = int(path.split("/")[-1])
-                data = self.read_patch(("name", "type"))
-
-                computer = service.update_computer(
-                    computer_id,
-                    data.get("name"),
-                    data.get("type")
-                )
-
-                self.send_json(computer)
-
-            elif path.startswith("/bookings/"):
-                booking_id = int(path.split("/")[-1])
-                data = self.read_patch(("customer_name", "hours"))
-
-                booking = service.update_booking(
-                    booking_id,
-                    data.get("customer_name"),
-                    data.get("hours")
-                )
-
-                self.send_json(booking)
-
-            else:
-                self.send_json({"error": "Маршрут не найден"}, 404)
-
-        except ValueError as error:
-            self.handle_error(error)
-
-    def do_DELETE(self):
-        path = urlparse(self.path).path
-
-        try:
-            if path.startswith("/computers/"):
-                computer_id = int(path.split("/")[-1])
-                service.delete_computer(computer_id)
-
-                self.send_json({"message": "Компьютер удален"})
-
-            elif path.startswith("/bookings/"):
-                booking_id = int(path.split("/")[-1])
-                service.delete_booking(booking_id)
-
-                self.send_json({"message": "Бронирование удалено"})
-
-            else:
-                self.send_json({"error": "Маршрут не найден"}, 404)
-
-        except ValueError as error:
-            self.handle_error(error)
+    do_GET = handle_api
+    do_POST = handle_api
+    do_PATCH = handle_api
+    do_DELETE = handle_api
 
 
 if __name__ == "__main__":
-    with HTTPServer(("localhost", 8000), GameClubHandler) as server:
+    with ThreadingHTTPServer(("localhost", 8000), GameClubHandler) as server:
         print("Сервер запущен на http://localhost:8000")
         server.serve_forever()

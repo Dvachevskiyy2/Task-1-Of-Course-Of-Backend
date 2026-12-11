@@ -1,7 +1,9 @@
 import json
+import socket
 import unittest
-from http.client import HTTPConnection
-from http.server import HTTPServer
+from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPConnection, HTTPResponse
+from http.server import ThreadingHTTPServer
 from threading import Thread
 from unittest.mock import patch
 
@@ -15,7 +17,7 @@ class GameClubApiTests(unittest.TestCase):
         service_patch.start()
         self.addCleanup(service_patch.stop)
 
-        self.server = HTTPServer(("127.0.0.1", 0), GameClubHandler)
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), GameClubHandler)
         self.addCleanup(self.server.server_close)
         thread = Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01})
         thread.start()
@@ -30,7 +32,10 @@ class GameClubApiTests(unittest.TestCase):
             connection.request(method, path, body=body, headers=headers)
             response = connection.getresponse()
             result = json.loads(response.read())
-            self.assertEqual(response.status, expected_status, result)
+            if isinstance(expected_status, tuple):
+                self.assertIn(response.status, expected_status, result)
+            else:
+                self.assertEqual(response.status, expected_status, result)
             return result
         finally:
             connection.close()
@@ -114,6 +119,39 @@ class GameClubApiTests(unittest.TestCase):
 
         self.request("PATCH", computer_path, 400, {"name": "PC-2", "type": "Стандарт"})
         self.assertEqual(self.request("GET", computer_path, 200)["name"], computer["name"])
+
+
+    def test_booking_limits_depend_on_computer_type(self):
+        standard = self.request("POST", "/computers", 201, {"name": "PC-S", "type": "Стандарт"})
+        gaming = self.create_computer()
+        data = {"computer_id": standard["id"], "customer_name": "Иван", "hours": 7}
+        self.request("POST", "/bookings", 400, data)
+        self.create_booking(standard["id"], hours=6)
+        booking = self.create_booking(gaming["id"], hours=12)
+
+        booking_path = f"/bookings/{booking['id']}"
+        self.request("PATCH", booking_path, 400, {"hours": 13})
+        self.assertEqual(self.request("GET", booking_path, 200), booking)
+
+    def test_slow_body_does_not_block_another_request(self):
+        with socket.create_connection(("127.0.0.1", self.server.server_port), timeout=5) as conn:
+            conn.sendall(b"POST /computers HTTP/1.1\r\nHost: localhost\r\nContent-Length: 20\r\n\r\n{")
+            self.assertEqual(self.request("GET", "/computers", 200), [])
+            with HTTPResponse(conn) as response:
+                response.begin()
+                self.assertEqual(response.status, 408)
+                self.assertIn("error", json.load(response))
+
+    def test_parallel_requests_cannot_book_same_computer_twice(self):
+        computer = self.create_computer()
+        data = {"computer_id": computer["id"], "customer_name": "Иван", "hours": 1}
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(self.request, "POST", "/bookings", (201, 400), data)
+            second = pool.submit(self.request, "POST", "/bookings", (201, 400), data)
+            responses = [first.result(), second.result()]
+
+        self.assertEqual(sum("error" in result for result in responses), 1)
+        self.assertEqual(len(self.request("GET", "/bookings", 200)), 1)
 
 
 if __name__ == "__main__":

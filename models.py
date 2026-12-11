@@ -1,19 +1,24 @@
 COMPUTER_TYPES = {
-    "Стандарт": 100,
-    "Игровой": 200
+    "Стандарт": {"hourly_price": 100, "max_hours": 6},
+    "Игровой": {"hourly_price": 200, "max_hours": 12}
 }
 
 
 class Computer:
     def __init__(self, computer_id, name, computer_type):
-        if computer_type not in COMPUTER_TYPES:
-            raise ValueError("Неизвестный тип компьютера")
-
         self.id = computer_id
         self.name = name
-        self.type = computer_type
         self.status = "Доступен"
-        self.hourly_price = COMPUTER_TYPES[computer_type]
+        self.set_type(computer_type)
+
+    def set_type(self, computer_type):
+        if not isinstance(computer_type, str) or computer_type not in COMPUTER_TYPES:
+            raise ValueError("Неизвестный тип компьютера")
+
+        rules = COMPUTER_TYPES[computer_type]
+        self.type = computer_type
+        self.hourly_price = rules["hourly_price"]
+        self.max_hours = rules["max_hours"]
 
 
 class Booking:
