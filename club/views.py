@@ -1,0 +1,195 @@
+import json
+import re
+from functools import wraps
+from threading import Lock
+
+from django.conf import settings
+from django.http import JsonResponse, UnreadablePostError
+
+from models import ValidationError
+from service import NotFoundError
+
+
+class RequestError(ValueError):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+
+
+def endpoint(view):
+    @wraps(view)
+    def wrapped(self, request, *args, **kwargs):
+        try:
+            return view(self, request, *args, **kwargs)
+        except RequestError as error:
+            return JsonResponse({"error": str(error)}, status=error.status)
+        except NotFoundError as error:
+            return JsonResponse({"error": str(error)}, status=404)
+        except ValidationError as error:
+            return JsonResponse({"error": str(error)}, status=400)
+
+    return wrapped
+
+
+def method_not_allowed(*methods):
+    return JsonResponse(
+        {"error": "Метод не поддерживается"},
+        status=405,
+        headers={"Allow": ", ".join(methods)},
+    )
+
+
+def parse_id(value):
+    try:
+        item_id = int(value)
+    except ValueError:
+        item_id = 0
+
+    if item_id <= 0:
+        raise RequestError(400, "ID должен быть положительным целым числом")
+    return item_id
+
+
+def reject_json_constant(value):
+    raise ValueError(f"Недопустимое значение JSON: {value}")
+
+
+def read_json(request):
+    if request.headers.get("Transfer-Encoding") is not None:
+        raise RequestError(400, "Transfer-Encoding не поддерживается")
+
+    length = request.META.get("CONTENT_LENGTH")
+    if not length:
+        raise RequestError(411, "Требуется Content-Length")
+    if not re.fullmatch(r"[0-9]+", length):
+        raise RequestError(400, "Некорректный Content-Length")
+
+    size = length.lstrip("0") or "0"
+    max_size = settings.DATA_UPLOAD_MAX_MEMORY_SIZE
+    if len(size) > len(str(max_size)) or int(size) > max_size:
+        raise RequestError(413, "Тело запроса слишком большое")
+
+    body_size = int(size)
+    try:
+        body = request.read(body_size)
+    except UnreadablePostError as error:
+        if isinstance(error.__cause__, TimeoutError):
+            raise RequestError(408, "Не удалось вовремя получить тело запроса")
+        raise RequestError(400, "Не удалось прочитать тело запроса")
+
+    if len(body) != body_size:
+        raise RequestError(400, "Тело запроса получено не полностью")
+    try:
+        data = json.loads(body.decode("utf-8"), parse_constant=reject_json_constant)
+    except (ValueError, RecursionError):
+        raise RequestError(400, "Некорректный JSON")
+    if not isinstance(data, dict):
+        raise RequestError(400, "Тело запроса должно быть JSON-объектом")
+    return data
+
+
+def read_fields(request, fields):
+    data = read_json(request)
+    unknown = data.keys() - fields
+    if unknown:
+        raise RequestError(400, "Неизвестные поля: " + ", ".join(sorted(unknown)))
+    if request.method == "POST":
+        missing = fields - data.keys()
+        if missing:
+            raise RequestError(400, "Отсутствуют поля: " + ", ".join(sorted(missing)))
+    elif not data:
+        raise RequestError(400, "Укажите хотя бы одно поле для изменения")
+    if any(value is None for value in data.values()):
+        raise RequestError(400, "Значения полей не могут быть null")
+    return data
+
+
+def read_filters(request, allowed):
+    params = request.GET
+    if params.keys() - allowed or any(len(values) != 1 for _, values in params.lists()):
+        raise RequestError(400, "Некорректные параметры фильтрации")
+    return params
+
+
+class GameClubViews:
+    def __init__(self, service):
+        self.service = service
+        self.lock = Lock()
+
+    def respond(self, operation, *args, status=200, message=None):
+        with self.lock:
+            data = operation(*args)
+            if message is not None:
+                data = {"message": message}
+            return JsonResponse(data, safe=False, status=status, json_dumps_params={"default": vars})
+
+    @endpoint
+    def computers(self, request):
+        if request.method == "GET":
+            params = read_filters(request, {"type", "status"})
+            return self.respond(self.service.filter_computers, params.get("type"), params.get("status"))
+        if request.method == "POST":
+            data = read_fields(request, {"name", "type"})
+            return self.respond(self.service.create_computer, data["name"], data["type"], status=201)
+        return method_not_allowed("GET", "POST")
+
+    @endpoint
+    def computer(self, request, item_id):
+        computer_id = parse_id(item_id)
+        if request.method == "GET":
+            return self.respond(self.service.get_computer, computer_id)
+        if request.method == "PATCH":
+            data = read_fields(request, {"name", "type"})
+            return self.respond(
+                self.service.update_computer, computer_id, data.get("name"), data.get("type")
+            )
+        if request.method == "DELETE":
+            return self.respond(self.service.delete_computer, computer_id, message="Компьютер удален")
+        return method_not_allowed("GET", "PATCH", "DELETE")
+
+    @endpoint
+    def bookings(self, request):
+        if request.method == "GET":
+            params = read_filters(request, {"status", "computer_id"})
+            computer_id = parse_id(params["computer_id"]) if "computer_id" in params else None
+            return self.respond(self.service.filter_bookings, params.get("status"), computer_id)
+        if request.method == "POST":
+            data = read_fields(request, {"computer_id", "customer_name", "hours"})
+            return self.respond(
+                self.service.create_booking,
+                data["computer_id"],
+                data["customer_name"],
+                data["hours"],
+                status=201,
+            )
+        return method_not_allowed("GET", "POST")
+
+    @endpoint
+    def booking(self, request, item_id):
+        booking_id = parse_id(item_id)
+        if request.method == "GET":
+            return self.respond(self.service.get_booking, booking_id)
+        if request.method == "PATCH":
+            data = read_fields(request, {"customer_name", "hours"})
+            return self.respond(
+                self.service.update_booking, booking_id, data.get("customer_name"), data.get("hours")
+            )
+        if request.method == "DELETE":
+            return self.respond(self.service.delete_booking, booking_id, message="Бронирование удалено")
+        return method_not_allowed("GET", "PATCH", "DELETE")
+
+    @endpoint
+    def booking_action(self, request, item_id, action):
+        if request.method != "POST":
+            return method_not_allowed("POST")
+        booking_id = parse_id(item_id)
+        operation = self.service.complete_booking if action == "complete" else self.service.cancel_booking
+        return self.respond(operation, booking_id)
+
+
+def bad_request(request, exception):
+    return JsonResponse({"error": "Некорректный запрос"}, status=400)
+
+
+def route_not_found(request, exception):
+    return JsonResponse({"error": "Маршрут не найден"}, status=404)
